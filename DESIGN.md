@@ -42,3 +42,10 @@ after a crash, and startup restores it. It is not an archive.
   media box (clipping). No re-encode, but the cropped-away area stays in the file.
 - Editor: whole scan dimmed outside the frame, orange frame, square corner handles
   (free mask only). Fixed masks have their real size, so they can't be resized.
+
+## Existing PDFs
+
+Reuse the export controls and orange comparison divider. Label the filmstrip
+and selection as images, since one embedded object may occur on several
+pages. Keep page editing and scanner controls out of this mode. Show the
+input file in the title, identify estimates, and save a separate copy.

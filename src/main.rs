@@ -7,6 +7,7 @@
 mod crop;
 mod export;
 mod pdf;
+mod reduce;
 mod theme;
 mod worker;
 mod zoom;
@@ -22,15 +23,36 @@ use zoom::Zoom;
 
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let mut args = std::env::args_os().skip(1);
+    let input = if args.next().as_deref() == Some(std::ffi::OsStr::new("--reduce-pdf")) {
+        let path = match args.next() {
+            Some(path) => std::path::absolute(path).ok(),
+            None => match rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_file() {
+                Some(path) => Some(path),
+                None => return Ok(()),
+            },
+        };
+        match path.ok_or_else(|| "Select one local PDF".to_owned()).and_then(reduce::Document::open) {
+            Ok(input) => Some(input),
+            Err(error) => {
+                eprintln!("{error}");
+                rfd::MessageDialog::new().set_title("Reduce Image Size").set_description(error)
+                    .set_level(rfd::MessageLevel::Error).show();
+                return Ok(());
+            }
+        }
+    } else { None };
+    let title = input.as_ref().map_or_else(|| "ds640-scan".into(), |(doc, _)|
+        format!("Reduce Image Size — {}", doc.path.display()));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ds640-scan")
+            .with_title(title)
             .with_app_id("ds640-scan")
             .with_inner_size([1100.0, 780.0])
             .with_min_inner_size([640.0, 420.0]),
         ..Default::default()
     };
-    eframe::run_native("ds640-scan", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
+    eframe::run_native("ds640-scan", options, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, input)))))
 }
 
 struct Page {
@@ -214,7 +236,7 @@ impl ExportUi {
 
     /// Whether `plan` belongs to the current goal (not an older request).
     fn plan_current(&self, ids: &[(u64, u64)]) -> bool {
-        self.plan.is_some() && self.sent.as_ref().is_some_and(|(g, i)| Some(*g) == self.goal() && i == ids)
+        self.plan_error.is_none() && self.plan.is_some() && self.sent.as_ref().is_some_and(|(g, i)| Some(*g) == self.goal() && i == ids)
             && self.progress.is_none()
     }
 
@@ -235,6 +257,7 @@ enum Confirm {
 }
 
 struct App {
+    document: Option<reduce::Document>,
     cmds: Sender<Cmd>,
     events: Receiver<Event>,
     status: Status,
@@ -275,11 +298,12 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: &egui::Context) -> Self {
+    fn new(ctx: &egui::Context, input: Option<(reduce::Document, Vec<worker::ScannedPage>)>) -> Self {
         theme::apply(ctx);
         let auto = true;
         let (preview_tx, preview_rx) = export::spawn_preview(ctx.clone());
         let mut app = Self {
+            document: input.as_ref().map(|(doc, _)| doc.clone()),
             cmds: crossbeam_channel::unbounded().0,
             events: crossbeam_channel::unbounded().1,
             status: Status::Absent,
@@ -304,13 +328,23 @@ impl App {
             requested: None,
             preview_tx,
             preview_rx,
-            planner: export::spawn_planner(ctx.clone()),
+            planner: export::spawn_planner(ctx.clone(), input.as_ref().map(|(doc, _)| doc.clone())),
             export: ExportUi::new(),
             scan_zoom: Zoom::default(),
             scan_zoom_page: None,
             crop_edit: false,
             crop_drag: None,
         };
+        if let Some((doc, images)) = input {
+            app.save_dir = doc.path.parent().map(PathBuf::from);
+            for image in images {
+                app.add_page(ctx, image, false);
+            }
+            app.selected = Some(0);
+            app.dirty = false;
+            app.view = View::Export;
+            return app;
+        }
         let (cmds, events) = worker::spawn(ctx.clone(), app.settings(), auto);
         app.cmds = cmds;
         app.events = events;
@@ -371,7 +405,10 @@ impl App {
                             ex.plan = Some(plan);
                             ex.plan_error = None;
                         }
-                        Err(err) => ex.plan_error = Some(err),
+                        Err(err) => {
+                            ex.plan = None;
+                            ex.plan_error = Some(err);
+                        }
                     }
                 }
                 export::PlanEvent::Planned { .. } => {}
@@ -384,10 +421,10 @@ impl App {
                     }
                     self.save_dir = path.parent().map(PathBuf::from);
                     self.notice = Some((
-                        format!("Saved {} pages ({}) to {}", page_ids.len(), human_bytes(bytes), path.display()),
+                        format!("Saved {} to {}", human_bytes(bytes), path.display()),
                         false,
                     ));
-                    self.view = View::Scan;
+                    if self.document.is_none() { self.view = View::Scan; }
                 }
                 export::PlanEvent::SaveFailed(err) => {
                     ex.saving = false;
@@ -588,18 +625,29 @@ impl App {
         }
     }
 
+    fn can_save(&self) -> bool {
+        if self.pages.is_empty() || self.export.saving {
+            return false;
+        }
+        if matches!(self.export.goal(), Some(export::Goal::Target(_))) {
+            let ids: Vec<_> = self.pages.iter().map(|p| (p.id, p.crop_rev)).collect();
+            return self.export.plan_current(&ids);
+        }
+        true
+    }
+
     /// Asks for a file name and saves with the export settings (background).
     fn save(&mut self) {
-        if self.pages.is_empty() || self.export.saving {
+        if !self.can_save() {
             return;
         }
         let params = self.export.params();
-        if !self.export.original && params.is_none() {
-            return; // target search still running
-        }
-        let name = chrono::Local::now().format("scan-%Y-%m-%d-%H%M.pdf").to_string();
+        let name = self.document.as_ref().map_or_else(
+            || chrono::Local::now().format("scan-%Y-%m-%d-%H%M.pdf").to_string(),
+            |doc| format!("{}-reduced.pdf", doc.path.file_stem().unwrap_or_default().to_string_lossy()),
+        );
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Save scan as PDF")
+            .set_title("Save PDF as")
             .add_filter("PDF", &["pdf"])
             .set_file_name(&name);
         if let Some(dir) = &self.save_dir {
@@ -629,6 +677,19 @@ impl App {
                 View::Scan => self.open_export(),
                 View::Export => self.save(),
             }
+        }
+        if self.document.is_some() {
+            if pressed(Modifiers::NONE, Key::Escape) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            if let Some(i) = self.selected {
+                if pressed(Modifiers::NONE, Key::ArrowUp) {
+                    self.selected = Some(i.saturating_sub(1));
+                } else if pressed(Modifiers::NONE, Key::ArrowDown) {
+                    self.selected = Some((i + 1).min(n - 1));
+                }
+            }
+            return;
         }
         if self.view == View::Export && pressed(Modifiers::NONE, Key::Escape) {
             self.view = View::Scan;
@@ -810,7 +871,7 @@ impl App {
                 if resp.clicked() || resp.drag_started() {
                     clicked = Some(i);
                 }
-                if resp.drag_started() {
+                if self.document.is_none() && resp.drag_started() {
                     self.drag = Some((i, i));
                 }
                 if resp.drag_stopped() {
@@ -1093,6 +1154,7 @@ impl App {
                     egui::RichText::new(match self.view {
                         View::Scan if self.crop_edit => "drag inside the frame to move · corners resize (free) · [ ] straighten (Shift: 1°) · wheel zoom · C / Esc done",
                         View::Scan => "Space scan · R / Shift+R rotate · C crop · Del delete · Alt+Up/Down move · drag to reorder · wheel zoom · Ctrl+S export",
+                        View::Export if self.document.is_some() => "drag divider to compare · wheel zoom · drag pan · Ctrl+S save copy · Esc close",
                         View::Export => "drag the orange divider to compare · wheel zoom · drag pan · double-click fit · Ctrl+S save · Esc back",
                     })
                         .color(theme::FG_DIM),
@@ -1109,17 +1171,21 @@ impl App {
     fn export_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            if ui.button("< back").on_hover_text("Back to scanning (Esc)").clicked() {
-                self.view = View::Scan;
+            if self.document.is_some() {
+                ui.label(egui::RichText::new("REDUCE IMAGE SIZE").color(theme::ACCENT).strong().monospace());
+                ui.label(format!("{} images", self.pages.len()));
+            } else {
+                if ui.button("< back").on_hover_text("Back to scanning (Esc)").clicked() {
+                    self.view = View::Scan;
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("EXPORT").color(theme::ACCENT).strong().monospace());
+                ui.label(egui::RichText::new(format!("{} pages", self.pages.len())).color(theme::FG_DIM));
             }
-            ui.separator();
-            ui.label(egui::RichText::new("EXPORT").color(theme::ACCENT).strong().monospace());
-            ui.label(egui::RichText::new(format!("{} pages", self.pages.len())).color(theme::FG_DIM));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ready = self.export.original || self.export.params().is_some();
                 let label = if self.export.saving { "SAVING…".to_owned() } else { "SAVE PDF…".to_owned() };
                 let save = egui::Button::new(egui::RichText::new(label).color(Color32::BLACK).strong()).fill(theme::ACCENT);
-                if ui.add_enabled(ready && !self.export.saving, save).on_hover_text("Ctrl+S").clicked() {
+                if ui.add_enabled(self.can_save(), save).on_hover_text("Ctrl+S").clicked() {
                     self.save();
                 }
             });
@@ -1131,6 +1197,7 @@ impl App {
         let any_crop = self.pages.iter().any(|p| p.crop.is_some());
         let original_total: u64 =
             self.pages.iter().map(|p| p.jpeg.len() as u64).sum::<u64>() + export::pdf_overhead(self.pages.len());
+        let original_total = self.document.as_ref().map_or(original_total, |doc| doc.data.len() as u64);
         let ex = &mut self.export;
         let heading = |ui: &mut egui::Ui, t: &str| {
             ui.add_space(6.0);
@@ -1138,8 +1205,12 @@ impl App {
         };
 
         heading(ui, "QUALITY");
-        ui.checkbox(&mut ex.original, "original quality")
+        if self.document.is_none() {
+            ui.checkbox(&mut ex.original, "original quality")
             .on_hover_text("Embed the scanner's JPEGs byte for byte: no re-encoding, no loss.");
+        } else {
+            ui.label("Applies to all listed images. Save to a new file.");
+        }
         if ex.original && any_crop {
             ui.label(
                 egui::RichText::new(
@@ -1185,7 +1256,7 @@ impl App {
             }
         });
 
-        heading(ui, "SIZE");
+        heading(ui, if self.document.is_some() { "PDF SIZE · ESTIMATE" } else { "SIZE" });
         let mono = |t: String| egui::RichText::new(t).monospace();
         let current = ex.plan_current(&ids);
         egui::Grid::new("sizes").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
@@ -1241,13 +1312,13 @@ impl App {
             ui.label(egui::RichText::new(err).color(theme::WARN));
         }
 
-        heading(ui, "THIS PAGE");
+        heading(ui, if self.document.is_some() { "THIS IMAGE" } else { "THIS PAGE" });
         if let Some(i) = self.selected.filter(|&i| i < self.pages.len()) {
             let p = &self.pages[i];
             let ex = &self.export;
             egui::Grid::new("page-sizes").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                 ui.label("original");
-                ui.label(mono(format!("{} · {} dpi", human_bytes(p.jpeg.len() as u64), p.dpi)));
+                ui.label(mono(format!("{} · {} dpi", human_bytes(self.document.as_ref().map_or(p.jpeg.len() as u64, |doc| doc.sizes[i])), p.dpi)));
                 ui.end_row();
                 if let Some(params) = ex.params().filter(|_| !ex.original) {
                     ui.label("export");
@@ -1292,11 +1363,11 @@ impl App {
         // Toolbar.
         let mut tool = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(full.min, Vec2::new(full.width(), tool_h))));
         tool.horizontal(|ui| {
-            ui.label(egui::RichText::new(format!("PAGE {}/{}", i + 1, self.pages.len())).color(theme::ACCENT).strong());
+            ui.label(egui::RichText::new(format!("{} {}/{}", if self.document.is_some() { "IMAGE" } else { "PAGE" }, i + 1, self.pages.len())).color(theme::ACCENT).strong());
             if ui.button("fit").on_hover_text("Double-click the page").clicked() {
                 self.export.zoom.fit();
             }
-            if ui.button("1:1").on_hover_text("One scan pixel per screen pixel").clicked() {
+            if ui.button("1:1").on_hover_text("One source pixel per screen pixel").clicked() {
                 self.export.zoom.one_to_one(view.shrink(8.0), aspect, shown_w, ppp);
             }
             if ui.button("2:1").clicked() {
@@ -1426,6 +1497,9 @@ impl eframe::App for App {
         self.poll_events(&ctx);
         self.shortcuts(&ctx);
 
+        if self.document.is_some() && self.export.saving && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(Confirm::Quit);

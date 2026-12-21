@@ -211,6 +211,7 @@ dependencies = [
 [[package]]
 name = "brother-ds640"
 version = "0.1.0"
+source = "git+https://github.com/0x53A/brother-ds640#83ee59a91d7d920214c6460d6df1873c421f2d87"
 dependencies = [
  "image",
  "log",

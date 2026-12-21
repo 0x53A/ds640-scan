@@ -3,8 +3,8 @@
 A small page-accumulator GUI for the Brother DS-640 sheet scanner, built on
 the open userspace driver [`brother-ds640`](https://github.com/EduBCNHomeAutomation/brother-ds640),
 used from the fork [0x53A/brother-ds640](https://github.com/0x53A/brother-ds640) (adds the
-fixed-area mode for 400/600 dpi). During development a `[patch]` section in `Cargo.toml`
-points it at a sibling checkout `../brother-ds640`. No SANE, no Brother software.
+fixed-area mode for 400/600 dpi). For local driver development, uncomment the `[patch]` section in
+`Cargo.toml` to use `../brother-ds640`. No SANE, no Brother software.
 
 - Insert a sheet against the **left** guide: it is scanned automatically (AUTO), or press Space.
 - Pages collect in the left strip: rotate (R / Shift+R), delete (Del), reorder (drag or Alt+Up/Down).
@@ -62,3 +62,31 @@ and prints whether the scanner accepts them, e.g.
 ## License
 
 MIT OR Apache-2.0, at your option.
+
+## Reduce images in existing PDFs
+
+Run `nix-shell --run ./install-reducer.sh` to build and install for this user.
+Right-click one local PDF in Dolphin and choose **Reduce Image Size…**.
+Other desktops can use the **Reduce Image Size** application launcher or
+bind a file action to `~/.local/share/pdf-image-reducer/reduce` with the
+selected file as its only argument. Paths respect XDG_DATA_HOME.
+Reinstall after changing the build or if Nix garbage collection removes
+the captured runtime libraries.
+
+The launcher invokes `ds640-scan --reduce-pdf [file]` with a private uv
+environment for PyMuPDF. No scanner or journal is opened. The filmstrip
+shows embedded images in document order. Reused images appear once and
+use their largest placement for resolution. The slider re-encodes all
+listed images as JPEG. Text, vectors and page layout stay in the PDF.
+Size and target are estimates because PDF structure can change on save.
+Save to a new name. Re-encoding can increase file size.
+
+The reader handles common 8-bit RGB and grayscale images. It skips inline,
+masked and small images (either side under 16 pixels), and rejects password
+protection and detected signature flags. Large files can take a while to
+open and the target search holds decoded images in memory.
+
+After installation, run `nix-shell --run 'bash tests/reducer.sh'` for the
+mixed-document round trip and overwrite check. To uninstall, remove
+`pdf-image-reducer/`, `applications/pdf-image-reducer.desktop` and
+`kio/servicemenus/pdf-image-reducer.desktop` under the user data directory.

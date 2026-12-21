@@ -14,7 +14,7 @@ crossbeam-channel = "0.5.17"
 eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 env_logger = "0.11.13"
 fast_image_resize = { version = "6.2.0", features = ["image"] }
-image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 jpeg-encoder = "0.7.1"
 log = "0.4.35"
 pdf-writer = "0.16.0"
@@ -23,7 +23,7 @@ rfd = "0.18.0"
 [dev-dependencies]
 rusb = "0.9.4"
 
-# Development: use the sibling checkout of the driver instead of the GitHub
-# fork. Remove (or comment out) once the driver changes are pushed.
-[patch."https://github.com/0x53A/brother-ds640"]
-brother-ds640 = { path = "../brother-ds640" }
+# Development: uncomment to build against a sibling checkout of the driver
+# instead of the GitHub fork (don't commit it uncommented).
+# [patch."https://github.com/0x53A/brother-ds640"]
+# brother-ds640 = { path = "../brother-ds640" }

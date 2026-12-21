@@ -221,7 +221,7 @@ impl Worker {
 }
 
 pub fn prepare(jpeg: Vec<u8>, dpi: u32) -> Result<ScannedPage, image::ImageError> {
-    let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)?;
+    let img = image::load_from_memory(&jpeg)?;
     let (width, height) = (img.width(), img.height());
     let thumb = img.thumbnail(PREVIEW_MAX, PREVIEW_MAX).into_rgb8();
     let preview = egui::ColorImage::from_rgb(

@@ -79,7 +79,7 @@ pub struct Encoded {
 }
 
 pub fn decode(jpeg: &[u8]) -> Result<image::RgbImage, String> {
-    image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
+    image::load_from_memory(jpeg)
         .map(|i| i.into_rgb8())
         .map_err(|e| e.to_string())
 }
@@ -252,7 +252,7 @@ impl Planner {
 type CacheKey = (u64, u64, Params);
 type Cache = HashMap<CacheKey, Arc<Encoded>>;
 
-pub fn spawn_planner(ctx: egui::Context) -> Planner {
+pub fn spawn_planner(ctx: egui::Context, document: Option<crate::reduce::Document>) -> Planner {
     let (job_tx, job_rx) = crossbeam_channel::unbounded::<PlanJob>();
     let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
     let generation = Arc::new(AtomicU64::new(0));
@@ -274,9 +274,11 @@ pub fn spawn_planner(ctx: egui::Context) -> Planner {
                             continue;
                         }
                         let progress = |done, total| send(PlanEvent::Progress { generation, done, total });
+                        let overhead = document.as_ref().map_or_else(|| pdf_overhead(pages.len()), |doc|
+                            (doc.data.len() as u64).saturating_sub(doc.sizes.iter().sum()));
                         let result = match goal {
-                            Goal::Manual(p) => plan_manual(&pages, p, &mut cache, &stale, &progress),
-                            Goal::Target(bytes) => plan_target(&pages, bytes, &mut cache, &stale, &progress),
+                            Goal::Manual(p) => plan_manual(&pages, p, overhead, &mut cache, &stale, &progress),
+                            Goal::Target(bytes) => plan_target(&pages, bytes, overhead, &mut cache, &stale, &progress),
                         };
                         // `None`: superseded by a newer plan.
                         if let Some(result) = result {
@@ -284,7 +286,7 @@ pub fn spawn_planner(ctx: egui::Context) -> Planner {
                         }
                     }
                     PlanJob::Save { pages, rotations, params, path } => {
-                        send(match save(&pages, &rotations, params, &path, &cache) {
+                        send(match save(&pages, &rotations, params, &path, &cache, document.as_ref()) {
                             Ok(bytes) => PlanEvent::Saved {
                                 path,
                                 page_ids: pages.iter().map(|p| p.id).collect(),
@@ -334,8 +336,8 @@ fn par_map<T: Sync, R: Send>(
     results.into_inner().expect("results lock").into_iter().collect()
 }
 
-fn total_of(sizes: &[u64]) -> u64 {
-    sizes.iter().sum::<u64>() + pdf_overhead(sizes.len())
+fn total_of(overhead: u64, sizes: &[u64]) -> u64 {
+    sizes.iter().sum::<u64>() + overhead
 }
 
 fn sizes_of(encs: &[Encoded]) -> Vec<u64> {
@@ -350,6 +352,7 @@ fn encode_page(src: &Src, p: Params) -> Result<Encoded, String> {
 fn plan_manual(
     pages: &[Src],
     p: Params,
+    overhead: u64,
     cache: &mut Cache,
     stale: &(dyn Fn() -> bool + Sync),
     progress: &(dyn Fn(usize, usize) + Sync),
@@ -373,7 +376,7 @@ fn plan_manual(
         for (src, e) in pages.iter().zip(encs) {
             cache.insert(src.key(p), e);
         }
-        Plan { params: p, total: total_of(&sizes), sizes, fits: true }
+        Plan { params: p, total: total_of(overhead, &sizes), sizes, fits: true }
     }))
 }
 
@@ -383,12 +386,13 @@ fn plan_manual(
 fn plan_target(
     pages: &[Src],
     target: u64,
+    overhead: u64,
     cache: &mut Cache,
     stale: &(dyn Fn() -> bool + Sync),
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Option<Result<Plan, String>> {
     let n = pages.len();
-    let max_dpi = pages.iter().map(|p| p.dpi).max().unwrap_or(300);
+    let max_dpi = pages.iter().map(|p| p.dpi).max().unwrap_or(300).max(75);
     let dpis: Vec<u32> = DPIS.iter().copied().filter(|&d| d <= max_dpi).collect();
     let decoded = par_map(pages, |s| decode(&s.jpeg).map(|img| s.cut(img)), stale, &|d| progress(d, n))?;
     let decoded: Vec<image::RgbImage> = match decoded.into_iter().collect() {
@@ -410,7 +414,7 @@ fn plan_target(
         while lo <= hi {
             let mid = lo + (hi - lo).div_ceil(2);
             let encs = try_q(mid)?;
-            if total_of(&sizes_of(&encs)) <= target {
+            if total_of(overhead, &sizes_of(&encs)) <= target {
                 found = Some((mid, encs));
                 lo = mid + 1;
             } else {
@@ -438,7 +442,7 @@ fn plan_target(
     }
     let (params, encs) = best?;
     let sizes = sizes_of(&encs);
-    let total = total_of(&sizes);
+    let total = total_of(overhead, &sizes);
     cache.clear();
     for (src, e) in pages.iter().zip(encs) {
         cache.insert(src.key(params), Arc::new(e));
@@ -446,7 +450,7 @@ fn plan_target(
     Some(Ok(Plan { params, sizes, total, fits: total <= target }))
 }
 
-fn save(pages: &[Src], rotations: &[u16], params: Option<Params>, path: &Path, cache: &Cache) -> Result<u64, String> {
+fn save(pages: &[Src], rotations: &[u16], params: Option<Params>, path: &Path, cache: &Cache, document: Option<&crate::reduce::Document>) -> Result<u64, String> {
     let encs: Vec<Option<Arc<Encoded>>> = match params {
         None => vec![None; pages.len()],
         Some(p) => {
@@ -463,6 +467,13 @@ fn save(pages: &[Src], rotations: &[u16], params: Option<Params>, path: &Path, c
             encs.into_iter().map(|e| e.map(Some)).collect::<Result<_, String>>()?
         }
     };
+    if let Some(doc) = document {
+        use std::io::Write;
+        let bytes = doc.process(Some(&encs))?;
+        let mut file = std::fs::File::create_new(path).map_err(|e| format!("Choose a new file name. {e}"))?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        return Ok(bytes.len() as u64);
+    }
     let mut pdf_pages = Vec::with_capacity(pages.len());
     for (i, s) in pages.iter().enumerate() {
         pdf_pages.push(match &encs[i] {
@@ -513,11 +524,11 @@ mod tests {
     fn target_search_meets_target() {
         let pages = vec![src(1), src(2)];
         let mut cache = Cache::new();
-        let full = plan_manual(&pages, Params { dpi: 300, quality: 92 }, &mut cache, &|| false, &|_, _| {})
+        let full = plan_manual(&pages, Params { dpi: 300, quality: 92 }, pdf_overhead(pages.len()), &mut cache, &|| false, &|_, _| {})
             .unwrap()
             .unwrap();
         let target = full.total / 3;
-        let plan = plan_target(&pages, target, &mut cache, &|| false, &|_, _| {}).unwrap().unwrap();
+        let plan = plan_target(&pages, target, pdf_overhead(pages.len()), &mut cache, &|| false, &|_, _| {}).unwrap().unwrap();
         assert!(plan.fits, "{plan:?} target {target}");
         assert!(plan.total <= target);
         assert!(plan.params.dpi < 300 || plan.params.quality < 92);
@@ -539,4 +550,20 @@ mod crop_tests {
         assert_eq!((e.width, e.height), (150, 100));
         assert!((e.dpi - 150.0).abs() < 0.01);
     }
+}
+
+#[test]
+#[ignore = "requires PyMuPDF and the mixed PDF fixture from tests/reducer.py"]
+fn reduce_mixed_pdf() {
+    let path = PathBuf::from(std::env::var_os("REDUCER_FIXTURE").unwrap());
+    let (doc, images) = crate::reduce::Document::open(path.clone()).unwrap();
+    assert_eq!(images.len(), 2);
+    let sources: Vec<_> = images.into_iter().enumerate().map(|(i, image)| {
+        assert_eq!(image.dpi, 300);
+        Src { id: i as u64, rev: 0, jpeg: image.jpeg, width: image.width, dpi: image.dpi, crop: None }
+    }).collect();
+    let reduce = |dest: &Path| save(&sources, &[], Some(Params { dpi: 200, quality: 75 }), dest, &Cache::new(), Some(&doc));
+    assert!(reduce(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), &*doc.data);
+    assert!(reduce(&path.with_extension("reduced.pdf")).unwrap() < doc.data.len() as u64);
 }
